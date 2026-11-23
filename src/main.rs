@@ -82,7 +82,7 @@ enum Message {
     QueueStreamDownloaded(
         std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
         Option<Handle>,
-        Option<Vec<f32>>,
+        Option<std::sync::Arc<[f32]>>,
         crate::soundcloud::TokenManager,
     ),
     QueueStreamFailed(String, crate::soundcloud::TokenManager),
@@ -90,7 +90,7 @@ enum Message {
         u64, // track id the prefetch was for
         std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
         Option<Handle>,
-        Option<Vec<f32>>,
+        Option<std::sync::Arc<[f32]>>,
         crate::soundcloud::TokenManager,
     ),
     NextTrackPrefetchFailed(String, crate::soundcloud::TokenManager),
@@ -113,7 +113,7 @@ struct PrefetchedTrack {
     track_id: u64,
     buffer: std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
     artwork: Option<Handle>,
-    waveform_peaks: Option<Vec<f32>>,
+    waveform_peaks: Option<std::sync::Arc<[f32]>>,
 }
 
 struct MyApp {
@@ -122,7 +122,7 @@ struct MyApp {
     user: String,
     artwork: Option<Handle>,
     artwork_anim: Animation<bool>, // Drives the fade/pop-in when artwork changes
-    waveform_peaks: Option<Vec<f32>>, // Peak data for canvas rendering
+    waveform_peaks: Option<std::sync::Arc<[f32]>>, // Peak data for canvas rendering
     audio_manager: AudioManager,
     queue_manager: QueueManager,
     pending_stream_download: bool, // Flag to track if we're downloading the next track

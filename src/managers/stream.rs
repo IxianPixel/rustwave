@@ -22,7 +22,7 @@ type StreamResult = Result<
     (
         Arc<SharedAudioBuffer>,
         Option<Handle>,
-        Option<Vec<f32>>,
+        Option<Arc<[f32]>>,
         TokenManager,
     ),
     (String, TokenManager),
@@ -130,7 +130,9 @@ async fn start_track_stream(
             return None;
         }
         match crate::utilities::download_waveform_bytes(&track.waveform_url).await {
-            Ok(bytes) => crate::utilities::extract_waveform_peaks(&bytes, 1800).ok(),
+            Ok(bytes) => crate::utilities::extract_waveform_peaks(&bytes, 1800)
+                .ok()
+                .map(Arc::from),
             Err(_) => None,
         }
     };

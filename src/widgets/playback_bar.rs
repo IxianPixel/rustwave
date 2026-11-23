@@ -34,7 +34,7 @@ pub fn get_playback_bar<'a>(
     is_playing: bool,
     current_position: Option<usize>,
     queue_length: usize,
-    waveform_peaks: Option<Vec<f32>>,
+    waveform_peaks: Option<std::sync::Arc<[f32]>>,
     settings: &config::AppSettings,
 ) -> iced::Element<'a, Message> {
     let album_image = if let Some(handle) = artwork {
