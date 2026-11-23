@@ -6,8 +6,9 @@ use tokio::try_join;
 use tokio_util::bytes::Bytes;
 
 use crate::models::{
-    SearchResults, SoundCloudActivityCollection, SoundCloudPlaylists, SoundCloudStreams,
-    SoundCloudTrack, SoundCloudTracks, SoundCloudUser, SoundCloudUserProfile, SoundCloudUsers,
+    SearchResults, SoundCloudActivityCollection, SoundCloudComments, SoundCloudPlaylists,
+    SoundCloudStreams, SoundCloudTrack, SoundCloudTracks, SoundCloudUser, SoundCloudUserProfile,
+    SoundCloudUsers,
 };
 
 /// Shared HTTP client so TLS handshakes and connections are reused across all
@@ -450,6 +451,40 @@ pub async fn get_user_reposted_tracks(
     }
 
     let body = response.json::<SoundCloudTracks>().await?;
+    Ok(body)
+}
+
+/// Fetches one page of a track's comments. Pass `next_href` from a previous
+/// page to continue paginating.
+pub async fn get_track_comments_paginated(
+    access_token: AccessToken,
+    track_id: u64,
+    next_href: Option<String>,
+) -> Result<SoundCloudComments, Box<dyn std::error::Error + Send + Sync>> {
+    let c = http_client();
+
+    let url = next_href
+        .unwrap_or_else(|| format!("https://api.soundcloud.com/tracks/{}/comments", track_id));
+
+    let mut request = c.get(&url).bearer_auth(access_token.secret());
+
+    // Only add query parameters if using the default URL (not a pagination URL)
+    if !url.contains("?") {
+        request = request.query(&[("limit", "200"), ("linked_partitioning", "true")]);
+    }
+
+    let response = request.send().await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "Failed to read error body".to_string());
+        return Err(format!("HTTP {} error: {}", status, error_text).into());
+    }
+
+    let body = response.json::<SoundCloudComments>().await?;
     Ok(body)
 }
 

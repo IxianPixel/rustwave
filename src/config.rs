@@ -63,10 +63,27 @@ impl RepeatMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub seekbar_type: SeekbarType,
+    /// Show timed SoundCloud comments as markers on the waveform seekbar
+    #[serde(default = "default_show_comments")]
+    pub show_comments: bool,
     pub repeat_mode: RepeatMode,
+}
+
+fn default_show_comments() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            seekbar_type: SeekbarType::default(),
+            show_comments: default_show_comments(),
+            repeat_mode: RepeatMode::default(),
+        }
+    }
 }
 
 pub fn get_settings_path() -> PathBuf {

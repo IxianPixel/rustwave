@@ -11,12 +11,13 @@ pub struct SoundCloudUsers {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct SoundCloudUser {
+    #[serde(default)]
     pub urn: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub full_name: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub avatar_url: String,
     pub followers_count: Option<u64>,
 }

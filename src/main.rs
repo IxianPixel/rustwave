@@ -73,6 +73,7 @@ enum Message {
     NextTrack,
     PreviousTrack,
     ToggleRepeatMode,
+    ToggleShowComments,
     TrackEnded,
     StartQueue(
         crate::models::SoundCloudTrack,
@@ -83,6 +84,7 @@ enum Message {
         std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
         Option<Handle>,
         Option<std::sync::Arc<[f32]>>,
+        std::sync::Arc<[crate::models::SoundCloudComment]>, // timed comments, sorted by timestamp
         crate::soundcloud::TokenManager,
     ),
     QueueStreamFailed(String, crate::soundcloud::TokenManager),
@@ -91,6 +93,7 @@ enum Message {
         std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
         Option<Handle>,
         Option<std::sync::Arc<[f32]>>,
+        std::sync::Arc<[crate::models::SoundCloudComment]>, // timed comments, sorted by timestamp
         crate::soundcloud::TokenManager,
     ),
     NextTrackPrefetchFailed(String, crate::soundcloud::TokenManager),
@@ -114,6 +117,7 @@ struct PrefetchedTrack {
     buffer: std::sync::Arc<crate::managers::audio_buffer::SharedAudioBuffer>,
     artwork: Option<Handle>,
     waveform_peaks: Option<std::sync::Arc<[f32]>>,
+    comments: std::sync::Arc<[crate::models::SoundCloudComment]>,
 }
 
 struct MyApp {
@@ -123,6 +127,7 @@ struct MyApp {
     artwork: Option<Handle>,
     artwork_anim: Animation<bool>, // Drives the fade/pop-in when artwork changes
     waveform_peaks: Option<std::sync::Arc<[f32]>>, // Peak data for canvas rendering
+    comments: std::sync::Arc<[crate::models::SoundCloudComment]>, // Current track's timed comments, sorted by timestamp
     audio_manager: AudioManager,
     queue_manager: QueueManager,
     pending_stream_download: bool, // Flag to track if we're downloading the next track
@@ -146,6 +151,8 @@ impl MyApp {
         self.title = track.title.clone();
         self.user = track.user.username.clone();
         self.audio_manager.track_duration = Duration::from_millis(track.duration);
+        // The old track's comments would be misplaced against the new duration
+        self.comments = std::sync::Arc::from([]);
         self.audio_manager.stream_loading = true;
         self.audio_manager.sink.clear();
         self.pending_stream_download = true;
@@ -158,6 +165,7 @@ impl MyApp {
                     prefetched.buffer,
                     prefetched.artwork,
                     prefetched.waveform_peaks,
+                    prefetched.comments,
                     token_manager,
                 ));
             }
@@ -168,11 +176,12 @@ impl MyApp {
         Task::perform(
             async move { crate::managers::download_track_stream(token_manager, &track_clone).await },
             |result| match result {
-                Ok((track_data, image_handle, waveform_peaks, token_manager)) => {
+                Ok((track_data, image_handle, waveform_peaks, comments, token_manager)) => {
                     Message::QueueStreamDownloaded(
                         track_data,
                         image_handle,
                         waveform_peaks,
+                        comments,
                         token_manager,
                     )
                 }
@@ -208,12 +217,13 @@ impl MyApp {
         Task::perform(
             async move { crate::managers::prefetch_track_stream(token_manager, &track).await },
             move |result| match result {
-                Ok((buffer, artwork, waveform_peaks, token_manager)) => {
+                Ok((buffer, artwork, waveform_peaks, comments, token_manager)) => {
                     Message::NextTrackPrefetched(
                         next_id,
                         buffer,
                         artwork,
                         waveform_peaks,
+                        comments,
                         token_manager,
                     )
                 }
@@ -236,6 +246,7 @@ impl MyApp {
                 artwork: None,
                 artwork_anim: Animation::new(true),
                 waveform_peaks: None,
+                comments: std::sync::Arc::from([]),
                 audio_manager: AudioManager::new(),
                 queue_manager: QueueManager::new(),
                 pending_stream_download: false,
@@ -274,12 +285,14 @@ impl MyApp {
                 track_data,
                 image_handle,
                 waveform_peaks,
+                comments,
                 token_manager,
             ) => {
                 // Update stored token manager
                 self.token_manager = Some(token_manager);
-                // Store waveform peak data
+                // Store waveform peak data and comments
                 self.waveform_peaks = waveform_peaks;
+                self.comments = comments;
 
                 // Load the track using AudioManager
                 if let Err(e) = self.audio_manager.load_track(track_data) {
@@ -310,6 +323,7 @@ impl MyApp {
                 buffer,
                 artwork,
                 waveform_peaks,
+                comments,
                 token_manager,
             ) => {
                 self.token_manager = Some(token_manager);
@@ -326,6 +340,7 @@ impl MyApp {
                         buffer,
                         artwork,
                         waveform_peaks,
+                        comments,
                     }) {
                         old.buffer.cancel();
                     }
@@ -449,6 +464,15 @@ impl MyApp {
 
                 Task::none()
             }
+            Message::ToggleShowComments => {
+                self.settings.show_comments = !self.settings.show_comments;
+
+                if let Err(e) = config::save_settings(&self.settings) {
+                    eprintln!("Failed to save settings: {}", e);
+                }
+
+                Task::none()
+            }
             Message::TrackEnded => {
                 match self.settings.repeat_mode {
                     config::RepeatMode::One => {
@@ -551,6 +575,7 @@ impl MyApp {
                 self.queue_manager.current_position(),
                 self.queue_manager.queue_length(),
                 self.waveform_peaks.clone(),
+                self.comments.clone(),
                 &self.settings,
             ),
             container(self.page.view())

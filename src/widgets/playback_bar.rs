@@ -8,6 +8,7 @@ use iced::{
     alignment::Vertical,
     widget::{Space, Svg, button, column, container, image, row, rule, slider, svg, text, tooltip},
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Wraps a control in a labelled tooltip shown after a short hover delay.
@@ -35,6 +36,7 @@ pub fn get_playback_bar<'a>(
     current_position: Option<usize>,
     queue_length: usize,
     waveform_peaks: Option<std::sync::Arc<[f32]>>,
+    comments: Arc<[crate::models::SoundCloudComment]>,
     settings: &config::AppSettings,
 ) -> iced::Element<'a, Message> {
     let album_image = if let Some(handle) = artwork {
@@ -44,6 +46,8 @@ pub fn get_playback_bar<'a>(
     }
     .opacity(artwork_opacity)
     .scale(0.85 + 0.15 * artwork_opacity);
+
+    let show_comments = settings.show_comments;
 
     let queue_text = if let Some(current_pos) = current_position {
         text(format!("Queue: {} of {}", current_pos + 1, queue_length))
@@ -131,6 +135,26 @@ pub fn get_playback_bar<'a>(
                                 config::RepeatMode::One => "Repeat: one",
                             },
                         ),
+                        tip(
+                            button(
+                                Svg::new(get_asset_path("assets/comment.svg"))
+                                    .width(22)
+                                    .height(22)
+                                    .style(move |_theme, _status| svg::Style {
+                                        color: Some(if show_comments {
+                                            Color::from_rgb(1.0, 1.0, 1.0)
+                                        } else {
+                                            Color::from_rgba(1.0, 1.0, 1.0, 0.35)
+                                        }),
+                                    }),
+                            )
+                            .on_press(Message::ToggleShowComments),
+                            if show_comments {
+                                "Comments: shown"
+                            } else {
+                                "Comments: hidden"
+                            },
+                        ),
                     ]
                     .spacing(5),
                     queue_text,
@@ -188,11 +212,16 @@ pub fn get_playback_bar<'a>(
             ]
             .padding(5)
         } else {
-            row![widgets::get_waveform_widget(
+            let waveform = widgets::get_waveform_widget(
                 waveform_peaks,
                 progress_bar_value / 100.0,
                 track_duration,
-            ),]
+            );
+            if show_comments {
+                row![waveform.comments(comments)]
+            } else {
+                row![waveform]
+            }
         },
         rule::horizontal(5.0),
     ]

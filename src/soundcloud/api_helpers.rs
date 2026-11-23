@@ -1,6 +1,6 @@
 use crate::models::{
-    SearchResults, SoundCloudActivityCollection, SoundCloudPlaylists, SoundCloudStreams,
-    SoundCloudTrack, SoundCloudTracks, SoundCloudUserProfile,
+    SearchResults, SoundCloudActivityCollection, SoundCloudComment, SoundCloudPlaylists,
+    SoundCloudStreams, SoundCloudTrack, SoundCloudTracks, SoundCloudUserProfile,
 };
 use crate::soundcloud::api;
 use crate::soundcloud::auth::{AuthError, TokenManager};
@@ -288,4 +288,60 @@ pub async fn get_track_streams_with_refresh(
         },
         Err(e) => Err((e, token_manager)),
     }
+}
+
+/// Upper bound on comment pages fetched per track (200 comments each), so a
+/// hugely popular track can't stall playback start on pagination
+const MAX_COMMENT_PAGES: usize = 10;
+
+/// Fetches a track's comments, following `next_href` pagination up to
+/// `MAX_COMMENT_PAGES`. If a later page fails, the comments gathered so far
+/// are returned rather than discarding them.
+pub async fn get_track_comments(
+    track_id: u64,
+    mut token_manager: TokenManager,
+) -> Result<(Vec<SoundCloudComment>, TokenManager), (AuthError, TokenManager)> {
+    let mut comments = Vec::new();
+    let mut next_href: Option<String> = None;
+
+    for page in 0..MAX_COMMENT_PAGES {
+        let token = match token_manager.get_fresh_token().await {
+            Ok(token) => token,
+            Err(e) => return Err((e, token_manager)),
+        };
+        match api::get_track_comments_paginated(token, track_id, next_href.take()).await {
+            Ok(batch) => {
+                comments.extend(batch.collection);
+                match batch.next_href {
+                    Some(href) if !href.is_empty() => next_href = Some(href),
+                    _ => break,
+                }
+            }
+            Err(e) if page > 0 => {
+                eprintln!("Failed to load further track comments: {}", e);
+                break;
+            }
+            Err(e) => {
+                let error_msg = format!("{}", e);
+                return if error_msg.contains("401")
+                    || error_msg.contains("403")
+                    || error_msg.contains("Unauthorized")
+                {
+                    Err((
+                        AuthError::OAuth(
+                            "Authentication failed while loading track comments".to_string(),
+                        ),
+                        token_manager,
+                    ))
+                } else {
+                    Err((
+                        AuthError::Other(format!("Failed to load track comments: {}", e)),
+                        token_manager,
+                    ))
+                };
+            }
+        }
+    }
+
+    Ok((comments, token_manager))
 }

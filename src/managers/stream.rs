@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::managers::audio_buffer::SharedAudioBuffer;
-use crate::models::SoundCloudTrack;
+use crate::models::{SoundCloudComment, SoundCloudTrack};
 use crate::soundcloud::TokenManager;
 use crate::soundcloud::{api, api_helpers};
 use futures::StreamExt;
@@ -23,16 +23,17 @@ type StreamResult = Result<
         Arc<SharedAudioBuffer>,
         Option<Handle>,
         Option<Arc<[f32]>>,
+        Arc<[SoundCloudComment]>,
         TokenManager,
     ),
     (String, TokenManager),
 >;
 
 /// Resolves a track's HLS stream and starts buffering it in the background,
-/// fetching artwork and waveform peaks concurrently. Returns as soon as the
-/// first audio segment is buffered, so playback can begin while the rest of
-/// the track downloads.
-/// Returns (audio_buffer, artwork_handle, waveform_peaks, token_manager)
+/// fetching artwork, waveform peaks and timed comments concurrently. Returns as
+/// soon as the first audio segment is buffered, so playback can begin while
+/// the rest of the track downloads.
+/// Returns (audio_buffer, artwork_handle, waveform_peaks, comments, token_manager)
 pub async fn download_track_stream(
     token_manager: TokenManager,
     track: &SoundCloudTrack,
@@ -137,10 +138,30 @@ async fn start_track_stream(
         }
     };
 
-    let (ready, image_handle, waveform_peaks) = tokio::join!(ready_rx, artwork_fut, waveform_fut);
+    // TokenManager clones share token state, so the comments fetch can refresh
+    // independently. Failure is non-fatal: the track just shows no comments.
+    let comments_tm = token_manager.clone();
+    let comments_fut = async move {
+        match api_helpers::get_track_comments(track.id, comments_tm).await {
+            Ok((comments, _)) => timed_comments(comments),
+            Err((e, _)) => {
+                eprintln!("Failed to load track comments: {}", e);
+                Arc::from([])
+            }
+        }
+    };
+
+    let (ready, image_handle, waveform_peaks, comments) =
+        tokio::join!(ready_rx, artwork_fut, waveform_fut, comments_fut);
 
     match ready {
-        Ok(Ok(())) => Ok((buffer, image_handle, waveform_peaks, token_manager)),
+        Ok(Ok(())) => Ok((
+            buffer,
+            image_handle,
+            waveform_peaks,
+            comments,
+            token_manager,
+        )),
         Ok(Err(e)) => Err((
             format!("Failed to download HLS stream: {}", e),
             token_manager,
@@ -150,6 +171,14 @@ async fn start_track_stream(
             token_manager,
         )),
     }
+}
+
+/// Keeps only comments pinned to a timestamp, sorted by it, so the waveform
+/// can place them and find the hovered one by binary search
+fn timed_comments(mut comments: Vec<SoundCloudComment>) -> Arc<[SoundCloudComment]> {
+    comments.retain(|c| c.timestamp.is_some());
+    comments.sort_by_key(|c| c.timestamp);
+    comments.into()
 }
 
 /// Marks the buffer finished when the download task exits by any path, so a
