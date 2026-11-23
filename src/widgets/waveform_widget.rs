@@ -10,7 +10,10 @@
 //! 2. **Per-frame overlays.** These are things that change with the cursor or
 //!    other fast-moving state, such as the hover preview or comment markers. They
 //!    are drawn after the cached layers in `Waveform::draw_overlays` and never
-//!    go into the caches.
+//!    go into the caches. They must be drawn inside their own
+//!    `Renderer::with_layer`: iced composites child layers above the base
+//!    layer, so anything drawn straight into the base layer would end up
+//!    *behind* the clipped cached layers.
 //!
 //! A custom `Widget` is used instead of a `canvas::Program` because cached
 //! geometry carries baked-in clip bounds: a `Program` can't clip it at
@@ -165,8 +168,11 @@ impl Waveform {
     /// widget's absolute layout bounds.
     ///
     /// To draw: build a `Frame::new(renderer, bounds.size())`, draw into it in
-    /// local coordinates, then call
-    /// `renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| r.draw_geometry(frame.into_geometry()))`.
+    /// local coordinates (text included), then draw the geometry inside a new
+    /// layer opened after the cached ones:
+    /// `renderer.with_layer(bounds, |r| r.with_translation(origin, |r| r.draw_geometry(geometry)))`.
+    /// Without that layer, the overlay lands in the base layer and renders
+    /// behind the cached waveform layers.
     fn draw_overlays(
         &self,
         state: &State,
@@ -179,8 +185,13 @@ impl Waveform {
         };
         let mut frame = Frame::new(renderer, bounds.size());
         self.draw_hover_overlay(&mut frame, hover_x);
-        renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| {
-            r.draw_geometry(frame.into_geometry())
+        let geometry = frame.into_geometry();
+        // Own layer, opened after the cached layers, so it composites on top
+        // of them (the base layer renders beneath all child layers).
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                renderer.draw_geometry(geometry)
+            });
         });
     }
 
