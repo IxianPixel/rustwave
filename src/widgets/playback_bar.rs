@@ -191,6 +191,7 @@ pub fn get_playback_bar<'a>(
             row![widgets::get_waveform_widget(
                 waveform_peaks,
                 progress_bar_value / 100.0,
+                track_duration,
             ),]
         },
         rule::horizontal(5.0),

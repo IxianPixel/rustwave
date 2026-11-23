@@ -8,7 +8,7 @@
 //!    is resized (the `Cache` handles that itself). On every frame the two cached
 //!    layers are drawn clipped at the progress split, so no geometry is rebuilt.
 //! 2. **Per-frame overlays.** These are things that change with the cursor or
-//!    other fast-moving state, such as a hover preview or comment markers. They
+//!    other fast-moving state, such as the hover preview or comment markers. They
 //!    are drawn after the cached layers in `Waveform::draw_overlays` and never
 //!    go into the caches.
 //!
@@ -17,14 +17,18 @@
 //! `progress_x`, but a widget can, with `Renderer::with_layer`.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use crate::Message;
+use crate::utilities::DurationFormat;
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Renderer as _};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
-use iced::widget::canvas::{self, Frame, Path};
+use iced::alignment::Vertical;
+use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
+use iced::widget::text::Alignment;
 use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 const PLAYED_COLOR: Color = Color::from_rgb(0.34, 0.59, 0.97); // Blue
@@ -32,6 +36,15 @@ const UNPLAYED_COLOR: Color = Color::from_rgb(0.4, 0.42, 0.49); // Grey
 /// Fraction of the widget height used by a full-scale peak (leaves padding).
 const BAR_HEIGHT_SCALE: f32 = 0.8;
 const DEFAULT_HEIGHT: f32 = 100.0;
+
+/// Lighter blue used for the hover preview between progress and cursor.
+const PREVIEW_COLOR: Color = Color::from_rgb(0.62, 0.77, 1.0);
+const CURSOR_LINE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.6);
+const TOOLTIP_BG: Color = Color::from_rgba(0.09, 0.09, 0.13, 0.9);
+const TOOLTIP_FG: Color = Color::from_rgb(0.92, 0.93, 0.96);
+const TOOLTIP_WIDTH: f32 = 46.0;
+const TOOLTIP_HEIGHT: f32 = 18.0;
+const TOOLTIP_TEXT_SIZE: f32 = 12.0;
 
 /// Placeholder shape shown before a track's real peaks are available. It is
 /// built once and shared, so the fallback path doesn't allocate per view.
@@ -50,6 +63,8 @@ pub struct Waveform {
     peaks: Arc<[f32]>,
     /// Playback progress, 0.0 to 1.0.
     progress: f32,
+    /// Track duration, used to label the hover position as mm:ss.
+    duration: Duration,
     height: Length,
 }
 
@@ -60,6 +75,9 @@ struct State {
     peaks: Arc<[f32]>,
     played: canvas::Cache,
     unplayed: canvas::Cache,
+    /// Cursor x (local to the widget) while hovering. Drives the per-frame
+    /// hover overlay only; it never touches the caches.
+    hover_x: Option<f32>,
 }
 
 impl State {
@@ -68,6 +86,7 @@ impl State {
             peaks: Arc::clone(peaks),
             played: canvas::Cache::new(),
             unplayed: canvas::Cache::new(),
+            hover_x: None,
         }
     }
 
@@ -82,10 +101,11 @@ impl State {
 }
 
 impl Waveform {
-    fn new(peaks: Option<Arc<[f32]>>, progress: f32) -> Self {
+    fn new(peaks: Option<Arc<[f32]>>, progress: f32, duration: Duration) -> Self {
         Self {
             peaks: peaks.unwrap_or_else(|| Arc::clone(&FALLBACK_PEAKS)),
             progress: progress.clamp(0.0, 1.0),
+            duration,
             height: Length::Fixed(DEFAULT_HEIGHT),
         }
     }
@@ -149,12 +169,95 @@ impl Waveform {
     /// `renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| r.draw_geometry(frame.into_geometry()))`.
     fn draw_overlays(
         &self,
-        _state: &State,
-        _renderer: &mut Renderer,
-        _bounds: Rectangle,
+        state: &State,
+        renderer: &mut Renderer,
+        bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) {
-        // No overlays yet.
+        let Some(hover_x) = state.hover_x else {
+            return;
+        };
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.draw_hover_overlay(&mut frame, hover_x);
+        renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| {
+            r.draw_geometry(frame.into_geometry())
+        });
+    }
+
+    /// Hover preview: lighter bars between the progress split and the cursor,
+    /// a cursor line, and an mm:ss time label. Drawn in local coordinates.
+    fn draw_hover_overlay(&self, frame: &mut Frame, hover_x: f32) {
+        let Size { width, height } = frame.size();
+        let hover_x = hover_x.clamp(0.0, width);
+        let split = self.split_x(width);
+
+        // Bars whose left edge lies between the split and the cursor, using
+        // the same left-edge rule as the cached played/unplayed layers.
+        let (start, end) = if hover_x >= split {
+            (split, hover_x)
+        } else {
+            (hover_x, split)
+        };
+        let bar_width = self.bar_width(width);
+        if bar_width > 0.0 && end > start && !self.peaks.is_empty() {
+            // Small epsilon: `split` sits exactly on a bar boundary, and float
+            // error there must not pull in a neighbouring bar.
+            let first = (start / bar_width - 1e-3).ceil().max(0.0) as usize;
+            let last = ((end / bar_width - 1e-3).ceil().max(0.0) as usize).min(self.peaks.len());
+            if first < last {
+                let drawn_width = bar_width.max(1.0);
+                let path = Path::new(|builder| {
+                    for (i, &peak) in self.peaks.iter().enumerate().take(last).skip(first) {
+                        let bar_height = peak * height * BAR_HEIGHT_SCALE;
+                        let y = (height - bar_height) / 2.0;
+                        builder.rectangle(
+                            Point::new(i as f32 * bar_width, y),
+                            Size::new(drawn_width, bar_height),
+                        );
+                    }
+                });
+                frame.fill(&path, PREVIEW_COLOR);
+            }
+        }
+
+        // Cursor line.
+        frame.stroke(
+            &Path::line(Point::new(hover_x, 0.0), Point::new(hover_x, height)),
+            Stroke::default()
+                .with_width(1.0)
+                .with_color(CURSOR_LINE_COLOR),
+        );
+
+        // Time label, clamped so it stays inside the widget. Skipped while
+        // the duration is unknown (stream still loading).
+        if self.duration.is_zero() || width <= 0.0 {
+            return;
+        }
+        let hover_time = self.duration.mul_f32(hover_x / width);
+        let half = TOOLTIP_WIDTH / 2.0;
+        let center_x = if width > TOOLTIP_WIDTH {
+            hover_x.clamp(half, width - half)
+        } else {
+            width / 2.0
+        };
+        let top = 2.0;
+        frame.fill(
+            &Path::rounded_rectangle(
+                Point::new(center_x - half, top),
+                Size::new(TOOLTIP_WIDTH, TOOLTIP_HEIGHT),
+                4.0.into(),
+            ),
+            TOOLTIP_BG,
+        );
+        frame.fill_text(Text {
+            content: hover_time.format_as_mmss(),
+            position: Point::new(center_x, top + TOOLTIP_HEIGHT / 2.0),
+            color: TOOLTIP_FG,
+            size: TOOLTIP_TEXT_SIZE.into(),
+            align_x: Alignment::Center,
+            align_y: Vertical::Center,
+            ..Text::default()
+        });
     }
 }
 
@@ -236,7 +339,7 @@ impl Widget<Message, Theme, Renderer> for Waveform {
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -246,12 +349,26 @@ impl Widget<Message, Theme, Renderer> for Waveform {
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
-            && let Some(position) = cursor.position_in(bounds)
-        {
-            let percent = (position.x / bounds.width * 100.0).clamp(0.0, 100.0);
-            shell.publish(Message::SeekToPosition(percent));
-            shell.capture_event();
+        let state = tree.state.downcast_mut::<State>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(position) = cursor.position_in(bounds) {
+                    let percent = (position.x / bounds.width * 100.0).clamp(0.0, 100.0);
+                    shell.publish(Message::SeekToPosition(percent));
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let hover = cursor.position_in(bounds).map(|p| p.x);
+                if hover != state.hover_x {
+                    state.hover_x = hover;
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) if state.hover_x.take().is_some() => {
+                shell.request_redraw();
+            }
+            _ => {}
         }
     }
 
@@ -284,9 +401,14 @@ impl<'a> From<Waveform> for Element<'a, Message> {
 /// * `waveform_peaks` - Peak data (shared, so cloning it per view is just a
 ///   pointer copy). `None` shows a placeholder shape.
 /// * `progress` - Current playback progress (0.0 to 1.0)
+/// * `duration` - Track duration, used for the hover time label
 ///
 /// Returns a [`Waveform`], which converts into an `Element`. Chain builder
 /// methods on it for further options.
-pub fn get_waveform_widget(waveform_peaks: Option<Arc<[f32]>>, progress: f32) -> Waveform {
-    Waveform::new(waveform_peaks, progress)
+pub fn get_waveform_widget(
+    waveform_peaks: Option<Arc<[f32]>>,
+    progress: f32,
+    duration: Duration,
+) -> Waveform {
+    Waveform::new(waveform_peaks, progress, duration)
 }
