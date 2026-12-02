@@ -59,12 +59,10 @@ const MARKER_SIZE: f32 = 3.0;
 const MARKER_BOTTOM_INSET: f32 = 2.0;
 const MARKER_COLOR: Color = Color::from_rgba(0.80, 0.84, 0.96, 0.55);
 const MARKER_HOVER_COLOR: Color = Color::from_rgb(0.98, 0.70, 0.53);
-/// How long each auto-shown (live) comment stays up.
-const LIVE_COMMENT_WINDOW: Duration = Duration::from_secs(3);
-/// Live comments posted close together queue up behind each other; one that
-/// would start more than this long after its own timestamp is skipped (it
-/// keeps its marker and still shows on hover). 9s is about 3 queued.
-const MAX_LIVE_COMMENT_DELAY: Duration = Duration::from_secs(9);
+/// How long each auto-shown (live) comment stays up. Comments posted while
+/// one is up don't queue: when it expires, the newest of them takes over (see
+/// [`build_live_schedule`]).
+const LIVE_COMMENT_WINDOW: Duration = Duration::from_secs(2);
 /// Minimum gap between the hover mm:ss label and a comment box below it.
 const COMMENT_LABEL_GAP: f32 = 4.0;
 /// Horizontal distance (px) from a marker within which it counts as hovered.
@@ -483,34 +481,39 @@ struct LiveSlot {
 }
 
 fn live_schedule(comments: &[SoundCloudComment]) -> Vec<LiveSlot> {
-    build_live_schedule(
-        comments,
-        LIVE_COMMENT_WINDOW.as_millis() as u64,
-        MAX_LIVE_COMMENT_DELAY.as_millis() as u64,
-    )
+    build_live_schedule(comments, LIVE_COMMENT_WINDOW.as_millis() as u64)
 }
 
-/// Queues timed comments so each shows for a full `window_ms`:
-/// `start_0 = ts_0`, `start_i = max(ts_i, start_prev + window_ms)`. A comment
-/// whose start would trail its timestamp by more than `max_delay_ms` is
-/// skipped, so a burst can't push the queue far from where it was posted.
-/// `comments` must be sorted by timestamp; untimed ones are ignored.
-fn build_live_schedule(
-    comments: &[SoundCloudComment],
-    window_ms: u64,
-    max_delay_ms: u64,
-) -> Vec<LiveSlot> {
+/// "Hold then catch up": each slot shows one comment for `window_ms`, with no
+/// backlog. A slot starts at `t = max(next unseen timestamp, previous slot's
+/// end)` and shows the newest comment with timestamp `<= t` that no earlier
+/// slot has passed over (latest timestamp, ties broken by highest id, since
+/// SoundCloud ids grow over time). So:
+/// - with nothing showing, the next comment shows at its own timestamp (the
+///   newest of any posted at that same timestamp);
+/// - when a slot expires, the newest comment posted during it takes over
+///   straight away, and the older ones are skipped (they keep their markers
+///   and still show on hover).
+///
+/// The shown comment is therefore never posted more than `window_ms` before
+/// its slot starts. `comments` must be sorted by timestamp, untimed ones first
+/// (they are ignored).
+fn build_live_schedule(comments: &[SoundCloudComment], window_ms: u64) -> Vec<LiveSlot> {
+    let ts = |i: usize| comments[i].timestamp.unwrap_or_default();
     let mut schedule: Vec<LiveSlot> = Vec::new();
-    for (index, comment) in comments.iter().enumerate() {
-        let Some(timestamp) = comment.timestamp else {
-            continue;
-        };
+    // First comment no slot has shown or passed over yet
+    let mut next = comments.partition_point(|c| c.timestamp.is_none());
+    while next < comments.len() {
         let start_ms = schedule
             .last()
-            .map_or(timestamp, |prev| timestamp.max(prev.start_ms + window_ms));
-        if start_ms - timestamp <= max_delay_ms {
-            schedule.push(LiveSlot { start_ms, index });
-        }
+            .map_or(ts(next), |prev| ts(next).max(prev.start_ms + window_ms));
+        // Every unseen comment posted by `start_ms` is a candidate
+        let end = next + comments[next..].partition_point(|c| c.timestamp <= Some(start_ms));
+        let index = (next..end)
+            .max_by_key(|&i| (ts(i), comments[i].id))
+            .expect("at least comments[next] is posted by start_ms");
+        schedule.push(LiveSlot { start_ms, index });
+        next = end;
     }
     schedule
 }
@@ -765,69 +768,142 @@ mod tests {
         schedule.iter().map(|s| (s.start_ms, s.index)).collect()
     }
 
+    /// Window used by the schedule tests; matches `LIVE_COMMENT_WINDOW`, which
+    /// `scheduled_comment` uses.
+    const W: u64 = 2_000;
+
     #[test]
-    fn schedule_queues_a_burst() {
-        // Four comments within a second each get a full 3s slot in turn
-        let comments = [
-            comment(1, Some(1_000)),
-            comment(2, Some(1_200)),
-            comment(3, Some(1_500)),
-            comment(4, Some(1_900)),
-        ];
-        let schedule = build_live_schedule(&comments, 3_000, 9_000);
-        assert_eq!(
-            starts(&schedule),
-            vec![(1_000, 0), (4_000, 1), (7_000, 2), (10_000, 3)]
-        );
-        assert_eq!(scheduled_comment(&schedule, 999), None);
-        assert_eq!(scheduled_comment(&schedule, 1_000), Some(0));
-        assert_eq!(scheduled_comment(&schedule, 3_999), Some(0));
-        assert_eq!(scheduled_comment(&schedule, 4_000), Some(1));
-        assert_eq!(scheduled_comment(&schedule, 12_999), Some(3));
-        assert_eq!(scheduled_comment(&schedule, 13_000), None);
+    fn window_constant_matches_tests() {
+        assert_eq!(LIVE_COMMENT_WINDOW.as_millis() as u64, W);
     }
 
     #[test]
-    fn schedule_caps_backlog() {
-        // Burst at t=0: starts 0, 3s, 6s, 9s fit the 9s cap; 12s+ are dropped
-        let comments: Vec<_> = (0..6).map(|i| comment(i, Some(0))).collect();
-        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+    fn schedule_burst_at_one_timestamp_shows_highest_id_once() {
+        // Ids out of order within the burst; no backlog afterwards
+        let comments = [
+            comment(7, Some(1_000)),
+            comment(42, Some(1_000)),
+            comment(3, Some(1_000)),
+            comment(9, Some(1_000)),
+        ];
+        let schedule = build_live_schedule(&comments, W);
+        assert_eq!(starts(&schedule), vec![(1_000, 1)]);
+        assert_eq!(scheduled_comment(&schedule, 999), None);
+        assert_eq!(scheduled_comment(&schedule, 1_000), Some(1));
+        assert_eq!(scheduled_comment(&schedule, 2_999), Some(1));
+        assert_eq!(scheduled_comment(&schedule, 3_000), None);
+    }
+
+    #[test]
+    fn schedule_dense_stream_shows_newest_every_window() {
+        // One comment every 500ms from 0 to 10s
+        let comments: Vec<_> = (0..=20).map(|i| comment(i, Some(i * 500))).collect();
+        let schedule = build_live_schedule(&comments, W);
+        // 0 at its timestamp, then at each expiry the newest posted by then
         assert_eq!(
             starts(&schedule),
-            vec![(0, 0), (3_000, 1), (6_000, 2), (9_000, 3)]
+            vec![
+                (0, 0),
+                (2_000, 4),
+                (4_000, 8),
+                (6_000, 12),
+                (8_000, 16),
+                (10_000, 20)
+            ]
         );
-        // A later comment queues behind the last kept one, not the dropped
-        let mut comments = comments;
-        comments.push(comment(9, Some(10_000)));
-        let schedule = build_live_schedule(&comments, 3_000, 9_000);
-        assert_eq!(
-            schedule.last(),
-            Some(&LiveSlot {
-                start_ms: 12_000,
-                index: 6
+        assert_eq!(scheduled_comment(&schedule, 5_999), Some(8));
+        assert_eq!(scheduled_comment(&schedule, 11_999), Some(20));
+        assert_eq!(scheduled_comment(&schedule, 12_000), None);
+    }
+
+    #[test]
+    fn schedule_catch_up_prefers_latest_timestamp_then_id() {
+        let comments = [
+            comment(1, Some(0)),
+            comment(50, Some(500)),
+            comment(2, Some(1_800)),
+            comment(3, Some(1_800)),
+            // Posted after the first slot ends: not a candidate at t=2000
+            comment(99, Some(2_100)),
+        ];
+        let schedule = build_live_schedule(&comments, W);
+        // At 2000: newest in (0, 2000] is ts 1800, id 3 beats id 2 (id 50 is
+        // higher but older). At 4000: 2100 is the only one left.
+        assert_eq!(starts(&schedule), vec![(0, 0), (2_000, 3), (4_000, 4)]);
+    }
+
+    #[test]
+    fn schedule_lag_never_exceeds_window() {
+        // Deterministic pseudo-random input: bursts, ties and gaps over 10 min
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rand = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // Coarse timestamps so many share one; random ids so tie order is
+        // arbitrary after sorting by timestamp only, as stream.rs does
+        let mut comments: Vec<_> = (0..3_000)
+            .map(|_| {
+                let ts = rand(600) * 1_000 + rand(4) * 250;
+                comment(rand(1_000_000), Some(ts))
             })
+            .collect();
+        comments.sort_by_key(|c| c.timestamp);
+        let key = |c: &SoundCloudComment| (c.timestamp.unwrap(), c.id);
+
+        let schedule = build_live_schedule(&comments, W);
+        assert!(!schedule.is_empty());
+        for (k, slot) in schedule.iter().enumerate() {
+            let shown = &comments[slot.index];
+            let ts = shown.timestamp.unwrap();
+            // Shown no earlier than posted, and never more than W behind
+            assert!(ts <= slot.start_ms && slot.start_ms - ts < W, "slot {k}");
+            // It's the newest of everything posted by its start
+            let newest = comments
+                .iter()
+                .filter(|c| c.timestamp.unwrap() <= slot.start_ms)
+                .map(key)
+                .max()
+                .unwrap();
+            assert_eq!(key(shown), newest, "slot {k}");
+            // Slots don't overlap, and a slot after a gap starts on a comment
+            if let Some(prev) = k.checked_sub(1).map(|p| schedule[p]) {
+                assert!(slot.start_ms >= prev.start_ms + W, "slot {k}");
+                if slot.start_ms > prev.start_ms + W {
+                    assert_eq!(slot.start_ms, ts, "slot {k}");
+                }
+            }
+        }
+        // Every comment is shown or passed over: nothing after the last slot
+        let last = schedule.last().unwrap();
+        assert!(
+            comments
+                .iter()
+                .all(|c| c.timestamp.unwrap() <= last.start_ms)
         );
     }
 
     #[test]
     fn schedule_keeps_spaced_comments_at_their_timestamps() {
         let comments = [comment(1, Some(1_000)), comment(2, Some(10_000))];
-        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+        let schedule = build_live_schedule(&comments, W);
         assert_eq!(starts(&schedule), vec![(1_000, 0), (10_000, 1)]);
         // Gap between windows shows nothing
-        assert_eq!(scheduled_comment(&schedule, 4_000), None);
+        assert_eq!(scheduled_comment(&schedule, 3_000), None);
         assert_eq!(scheduled_comment(&schedule, 9_999), None);
         assert_eq!(scheduled_comment(&schedule, 10_500), Some(1));
     }
 
     #[test]
     fn schedule_empty_and_untimed() {
-        assert!(build_live_schedule(&[], 3_000, 9_000).is_empty());
+        assert!(build_live_schedule(&[], W).is_empty());
         assert_eq!(scheduled_comment(&[], 1_000), None);
         let untimed = [comment(1, None), comment(2, None)];
-        assert!(build_live_schedule(&untimed, 3_000, 9_000).is_empty());
+        assert!(build_live_schedule(&untimed, W).is_empty());
         let mixed = [comment(1, None), comment(2, Some(5_000))];
-        let schedule = build_live_schedule(&mixed, 3_000, 9_000);
+        let schedule = build_live_schedule(&mixed, W);
         assert_eq!(starts(&schedule), vec![(5_000, 1)]);
         assert_eq!(scheduled_comment(&schedule, 4_000), None);
         assert_eq!(scheduled_comment(&schedule, 6_000), Some(1));
