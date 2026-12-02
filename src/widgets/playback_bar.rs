@@ -137,16 +137,21 @@ pub fn get_playback_bar<'a>(
                         ),
                         tip(
                             button(
-                                Svg::new(get_asset_path("assets/comment.svg"))
-                                    .width(22)
-                                    .height(22)
-                                    .style(move |_theme, _status| svg::Style {
-                                        color: Some(if show_comments {
-                                            Color::from_rgb(1.0, 1.0, 1.0)
-                                        } else {
-                                            Color::from_rgba(1.0, 1.0, 1.0, 0.35)
-                                        }),
+                                // Off: crossed-out bubble, slightly dimmed
+                                Svg::new(get_asset_path(if show_comments {
+                                    "assets/comment.svg"
+                                } else {
+                                    "assets/comment_off.svg"
+                                }))
+                                .width(22)
+                                .height(22)
+                                .style(move |_theme, _status| svg::Style {
+                                    color: Some(if show_comments {
+                                        Color::from_rgb(1.0, 1.0, 1.0)
+                                    } else {
+                                        Color::from_rgba(1.0, 1.0, 1.0, 0.6)
                                     }),
+                                }),
                             )
                             .on_press(Message::ToggleShowComments),
                             if show_comments {

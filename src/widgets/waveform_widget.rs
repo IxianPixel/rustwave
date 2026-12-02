@@ -2,15 +2,19 @@
 //!
 //! Rendering is split into two parts:
 //!
-//! 1. **Cached layers.** The bars are tessellated once per colour (played and
-//!    unplayed) into a `canvas::Cache`. Each cache is rebuilt only when the
-//!    peaks change (see `State::sync`, called from `Widget::diff`) or the widget
-//!    is resized (the `Cache` handles that itself). On every frame the two cached
-//!    layers are drawn clipped at the progress split, so no geometry is rebuilt.
+//! 1. **Cached layers.** The bars are tessellated once per colour (played,
+//!    unplayed and hover preview) into a `canvas::Cache`. Each cache is
+//!    rebuilt only when the peaks change (see `State::sync`, called from
+//!    `Widget::diff`) or the widget is resized (the `Cache` handles that
+//!    itself). On every frame the cached layers are drawn clipped (played and
+//!    unplayed at the progress split, preview to the span between the split
+//!    and the cursor), so no geometry is rebuilt. Never tessellate the bars
+//!    per frame: lyon takes tens of ms (release) to fill ~1800 adjacent bars.
 //! 2. **Per-frame overlays.** These are things that change with the cursor or
-//!    other fast-moving state, such as the hover preview or comment markers. They
-//!    are drawn after the cached layers in `Waveform::draw_overlays` and never
-//!    go into the caches. They must be drawn inside their own
+//!    other fast-moving state, such as the hover cursor line, time label or
+//!    comment tooltip. They are drawn after the cached layers in
+//!    `Waveform::draw_overlays` and never go into the caches. They must be
+//!    drawn inside their own
 //!    `Renderer::with_layer`: iced composites child layers above the base
 //!    layer, so anything drawn straight into the base layer would end up
 //!    *behind* the clipped cached layers.
@@ -55,9 +59,19 @@ const MARKER_SIZE: f32 = 3.0;
 const MARKER_BOTTOM_INSET: f32 = 2.0;
 const MARKER_COLOR: Color = Color::from_rgba(0.80, 0.84, 0.96, 0.55);
 const MARKER_HOVER_COLOR: Color = Color::from_rgb(0.98, 0.70, 0.53);
+/// How long each auto-shown (live) comment stays up.
+const LIVE_COMMENT_WINDOW: Duration = Duration::from_secs(3);
+/// Live comments posted close together queue up behind each other; one that
+/// would start more than this long after its own timestamp is skipped (it
+/// keeps its marker and still shows on hover). 9s is about 3 queued.
+const MAX_LIVE_COMMENT_DELAY: Duration = Duration::from_secs(9);
+/// Minimum gap between the hover mm:ss label and a comment box below it.
+const COMMENT_LABEL_GAP: f32 = 4.0;
 /// Horizontal distance (px) from a marker within which it counts as hovered.
 const COMMENT_HIT_RADIUS_PX: f32 = 4.0;
 const COMMENT_TEXT_SIZE: f32 = 13.0;
+/// Top edge of the hover mm:ss label.
+const LABEL_TOP: f32 = 2.0;
 const COMMENT_PADDING: f32 = 6.0;
 const COMMENT_MAX_WIDTH: f32 = 420.0;
 /// Rough average glyph width as a fraction of font size, used to size the
@@ -99,11 +113,18 @@ struct State {
     peaks: Arc<[f32]>,
     played: canvas::Cache,
     unplayed: canvas::Cache,
+    /// All bars in the hover preview colour, clipped per frame to the span
+    /// between the split and the cursor. Tessellating just that span every
+    /// mouse move cost tens of ms (lyon is slow on many adjacent rects).
+    preview: canvas::Cache,
     /// The comments and duration the marker cache was built from. Comments
     /// are compared by pointer, like the peaks.
     comments: Arc<[SoundCloudComment]>,
     marker_duration: Duration,
     markers: canvas::Cache,
+    /// When each live comment shows, built from `comments` alongside the
+    /// marker cache. Sorted by start.
+    live_schedule: Vec<LiveSlot>,
     /// Cursor x (local to the widget) while hovering. Drives the per-frame
     /// hover overlay only; it never touches the caches.
     hover_x: Option<f32>,
@@ -115,9 +136,11 @@ impl State {
             peaks: Arc::clone(&waveform.peaks),
             played: canvas::Cache::new(),
             unplayed: canvas::Cache::new(),
+            preview: canvas::Cache::new(),
             comments: Arc::clone(&waveform.comments),
             marker_duration: waveform.duration,
             markers: canvas::Cache::new(),
+            live_schedule: live_schedule(&waveform.comments),
             hover_x: None,
         }
     }
@@ -128,6 +151,7 @@ impl State {
             self.peaks = Arc::clone(&waveform.peaks);
             self.played.clear();
             self.unplayed.clear();
+            self.preview.clear();
         }
         if !Arc::ptr_eq(&self.comments, &waveform.comments)
             || self.marker_duration != waveform.duration
@@ -135,6 +159,7 @@ impl State {
             self.comments = Arc::clone(&waveform.comments);
             self.marker_duration = waveform.duration;
             self.markers.clear();
+            self.live_schedule = live_schedule(&self.comments);
         }
     }
 }
@@ -183,6 +208,18 @@ impl Waveform {
         (played_bars * bar_width).min(width)
     }
 
+    /// The x range (local) of the hover preview: whole bars whose left edge
+    /// lies between the progress split and the cursor, using the same
+    /// left-edge rule as the played/unplayed layers. `None` if no bar is in it.
+    fn preview_span(&self, width: f32, hover_x: f32) -> Option<(f32, f32)> {
+        preview_span(
+            self.split_x(width),
+            hover_x.clamp(0.0, width),
+            self.bar_width(width),
+            self.peaks.len(),
+        )
+    }
+
     /// Fill all bars as a single path in one colour. Called only when a
     /// cache is (re)built.
     fn fill_bars(&self, frame: &mut Frame, color: Color) {
@@ -224,17 +261,24 @@ impl Waveform {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) {
-        let Some(hover_x) = state.hover_x else {
+        let hover_x = state.hover_x;
+        let hovered = hover_x.and_then(|x| self.comment_at(x, bounds.width));
+        // A hovered comment takes precedence over the live one
+        let live = hovered
+            .is_none()
+            .then(|| self.live_comment(state))
+            .flatten();
+        if hover_x.is_none() && live.is_none() {
             return;
-        };
+        }
+
         let mut frame = Frame::new(renderer, bounds.size());
-        // A hovered comment replaces the time label, so the two don't overlap
-        match self.comment_at(hover_x, bounds.width) {
-            Some(comment) => {
-                self.draw_hover_overlay(&mut frame, hover_x, false);
-                self.draw_comment_tooltip(&mut frame, comment);
-            }
-            None => self.draw_hover_overlay(&mut frame, hover_x, true),
+        if let Some(x) = hover_x {
+            self.draw_hover_overlay(&mut frame, x);
+        }
+        // The mm:ss label sits at the top; comment boxes are centred below it
+        if let Some(comment) = hovered.or(live) {
+            self.draw_comment_tooltip(&mut frame, comment);
         }
         let geometry = frame.into_geometry();
         // Own layer, opened after the cached layers, so it composites on top
@@ -246,41 +290,12 @@ impl Waveform {
         });
     }
 
-    /// Hover preview: lighter bars between the progress split and the cursor,
-    /// a cursor line, and an mm:ss time label. Drawn in local coordinates.
-    fn draw_hover_overlay(&self, frame: &mut Frame, hover_x: f32, show_time: bool) {
+    /// Hover cursor line and mm:ss time label. Drawn in local coordinates.
+    /// The lighter preview bars come from the cached `preview` layer instead
+    /// (see [`Waveform::preview_span`]).
+    fn draw_hover_overlay(&self, frame: &mut Frame, hover_x: f32) {
         let Size { width, height } = frame.size();
         let hover_x = hover_x.clamp(0.0, width);
-        let split = self.split_x(width);
-
-        // Bars whose left edge lies between the split and the cursor, using
-        // the same left-edge rule as the cached played/unplayed layers.
-        let (start, end) = if hover_x >= split {
-            (split, hover_x)
-        } else {
-            (hover_x, split)
-        };
-        let bar_width = self.bar_width(width);
-        if bar_width > 0.0 && end > start && !self.peaks.is_empty() {
-            // Small epsilon: `split` sits exactly on a bar boundary, and float
-            // error there must not pull in a neighbouring bar.
-            let first = (start / bar_width - 1e-3).ceil().max(0.0) as usize;
-            let last = ((end / bar_width - 1e-3).ceil().max(0.0) as usize).min(self.peaks.len());
-            if first < last {
-                let drawn_width = bar_width.max(1.0);
-                let path = Path::new(|builder| {
-                    for (i, &peak) in self.peaks.iter().enumerate().take(last).skip(first) {
-                        let bar_height = peak * height * BAR_HEIGHT_SCALE;
-                        let y = (height - bar_height) / 2.0;
-                        builder.rectangle(
-                            Point::new(i as f32 * bar_width, y),
-                            Size::new(drawn_width, bar_height),
-                        );
-                    }
-                });
-                frame.fill(&path, PREVIEW_COLOR);
-            }
-        }
 
         // Cursor line.
         frame.stroke(
@@ -292,7 +307,7 @@ impl Waveform {
 
         // Time label, clamped so it stays inside the widget. Skipped while
         // the duration is unknown (stream still loading).
-        if !show_time || self.duration.is_zero() || width <= 0.0 {
+        if self.duration.is_zero() || width <= 0.0 {
             return;
         }
         let hover_time = self.duration.mul_f32(hover_x / width);
@@ -302,7 +317,7 @@ impl Waveform {
         } else {
             width / 2.0
         };
-        let top = 2.0;
+        let top = LABEL_TOP;
         frame.fill(
             &Path::rounded_rectangle(
                 Point::new(center_x - half, top),
@@ -343,6 +358,17 @@ impl Waveform {
         comment_near(&self.comments, target, tolerance).map(|i| &self.comments[i])
     }
 
+    /// The comment scheduled at the current playback position (see
+    /// [`live_schedule`]). A pure function of the position, so pausing keeps
+    /// the current one up and seeking shows whatever is scheduled there.
+    fn live_comment<'s>(&self, state: &'s State) -> Option<&'s SoundCloudComment> {
+        if self.duration.is_zero() {
+            return None;
+        }
+        let position_ms = self.duration.mul_f32(self.progress).as_millis() as u64;
+        scheduled_comment(&state.live_schedule, position_ms).map(|i| &state.comments[i])
+    }
+
     /// Small markers along the bottom strip. Called only when the marker
     /// cache is (re)built.
     fn fill_markers(&self, frame: &mut Frame) {
@@ -370,6 +396,9 @@ impl Waveform {
 
     /// Highlighted marker plus a "username: body" tooltip centred on it.
     /// Drawn in local coordinates.
+    /// The box is vertically centred, but never higher than just below the
+    /// hover mm:ss label (at 100px it spans ~35-65px, the label 2-20px), and
+    /// clamped horizontally inside the bounds.
     fn draw_comment_tooltip(&self, frame: &mut Frame, comment: &SoundCloudComment) {
         let Size { width, height } = frame.size();
         let Some(marker_x) = comment.timestamp.and_then(|t| self.comment_x(t, width)) else {
@@ -399,7 +428,7 @@ impl Waveform {
         let box_w = (text_w + 2.0 * COMMENT_PADDING).min(width);
         let box_h = COMMENT_TEXT_SIZE * 1.3 + 2.0 * COMMENT_PADDING;
         let box_x = (marker_x - box_w / 2.0).clamp(0.0, (width - box_w).max(0.0));
-        let box_y = 2.0;
+        let box_y = ((height - box_h) / 2.0).max(LABEL_TOP + TOOLTIP_HEIGHT + COMMENT_LABEL_GAP);
 
         frame.fill(
             &Path::rounded_rectangle(
@@ -443,6 +472,73 @@ fn comment_near(
         .filter(|&(_, d)| d <= tolerance_ms)
         .min_by_key(|&(_, d)| d)
         .map(|(i, _)| i)
+}
+
+/// One entry of the live-comment schedule: comment `index` shows from
+/// `start_ms` for `LIVE_COMMENT_WINDOW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveSlot {
+    start_ms: u64,
+    index: usize,
+}
+
+fn live_schedule(comments: &[SoundCloudComment]) -> Vec<LiveSlot> {
+    build_live_schedule(
+        comments,
+        LIVE_COMMENT_WINDOW.as_millis() as u64,
+        MAX_LIVE_COMMENT_DELAY.as_millis() as u64,
+    )
+}
+
+/// Queues timed comments so each shows for a full `window_ms`:
+/// `start_0 = ts_0`, `start_i = max(ts_i, start_prev + window_ms)`. A comment
+/// whose start would trail its timestamp by more than `max_delay_ms` is
+/// skipped, so a burst can't push the queue far from where it was posted.
+/// `comments` must be sorted by timestamp; untimed ones are ignored.
+fn build_live_schedule(
+    comments: &[SoundCloudComment],
+    window_ms: u64,
+    max_delay_ms: u64,
+) -> Vec<LiveSlot> {
+    let mut schedule: Vec<LiveSlot> = Vec::new();
+    for (index, comment) in comments.iter().enumerate() {
+        let Some(timestamp) = comment.timestamp else {
+            continue;
+        };
+        let start_ms = schedule
+            .last()
+            .map_or(timestamp, |prev| timestamp.max(prev.start_ms + window_ms));
+        if start_ms - timestamp <= max_delay_ms {
+            schedule.push(LiveSlot { start_ms, index });
+        }
+    }
+    schedule
+}
+
+/// The comment index whose slot covers `position_ms`
+/// (`start <= position < start + window`), by binary search on start.
+fn scheduled_comment(schedule: &[LiveSlot], position_ms: u64) -> Option<usize> {
+    let window_ms = LIVE_COMMENT_WINDOW.as_millis() as u64;
+    let idx = schedule.partition_point(|slot| slot.start_ms <= position_ms);
+    let slot = schedule.get(idx.checked_sub(1)?)?;
+    (position_ms - slot.start_ms < window_ms).then_some(slot.index)
+}
+
+/// See [`Waveform::preview_span`]. `split` sits on a bar boundary.
+fn preview_span(split: f32, hover_x: f32, bar_width: f32, bars: usize) -> Option<(f32, f32)> {
+    let (start, end) = if hover_x >= split {
+        (split, hover_x)
+    } else {
+        (hover_x, split)
+    };
+    if bar_width <= 0.0 || end <= start || bars == 0 {
+        return None;
+    }
+    // Small epsilon: `split` sits exactly on a bar boundary, and float error
+    // there must not pull in a neighbouring bar.
+    let first = (start / bar_width - 1e-3).ceil().max(0.0) as usize;
+    let last = ((end / bar_width - 1e-3).ceil().max(0.0) as usize).min(bars);
+    (first < last).then_some((first as f32 * bar_width, last as f32 * bar_width))
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -523,6 +619,25 @@ impl Widget<Message, Theme, Renderer> for Waveform {
             };
             renderer.with_layer(clip, |renderer| {
                 renderer.with_translation(origin, |renderer| renderer.draw_geometry(unplayed));
+            });
+        }
+
+        // Hover preview: the cached preview layer clipped to the hovered span,
+        // above the halves (and below the markers).
+        if let Some((x0, x1)) = state
+            .hover_x
+            .and_then(|x| self.preview_span(bounds.width, x))
+        {
+            let preview = state
+                .preview
+                .draw(renderer, size, |frame| self.fill_bars(frame, PREVIEW_COLOR));
+            let clip = Rectangle {
+                x: bounds.x + x0,
+                width: x1 - x0,
+                ..bounds
+            };
+            renderer.with_layer(clip, |renderer| {
+                renderer.with_translation(origin, |renderer| renderer.draw_geometry(preview));
             });
         }
 
@@ -644,6 +759,94 @@ mod tests {
         assert_eq!(comment_near(&comments, 0, 1_000), Some(0));
         assert_eq!(comment_near(&comments, 25_000, 6_000), Some(3));
         assert_eq!(comment_near(&comments, 12_000, 500), None);
+    }
+
+    fn starts(schedule: &[LiveSlot]) -> Vec<(u64, usize)> {
+        schedule.iter().map(|s| (s.start_ms, s.index)).collect()
+    }
+
+    #[test]
+    fn schedule_queues_a_burst() {
+        // Four comments within a second each get a full 3s slot in turn
+        let comments = [
+            comment(1, Some(1_000)),
+            comment(2, Some(1_200)),
+            comment(3, Some(1_500)),
+            comment(4, Some(1_900)),
+        ];
+        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+        assert_eq!(
+            starts(&schedule),
+            vec![(1_000, 0), (4_000, 1), (7_000, 2), (10_000, 3)]
+        );
+        assert_eq!(scheduled_comment(&schedule, 999), None);
+        assert_eq!(scheduled_comment(&schedule, 1_000), Some(0));
+        assert_eq!(scheduled_comment(&schedule, 3_999), Some(0));
+        assert_eq!(scheduled_comment(&schedule, 4_000), Some(1));
+        assert_eq!(scheduled_comment(&schedule, 12_999), Some(3));
+        assert_eq!(scheduled_comment(&schedule, 13_000), None);
+    }
+
+    #[test]
+    fn schedule_caps_backlog() {
+        // Burst at t=0: starts 0, 3s, 6s, 9s fit the 9s cap; 12s+ are dropped
+        let comments: Vec<_> = (0..6).map(|i| comment(i, Some(0))).collect();
+        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+        assert_eq!(
+            starts(&schedule),
+            vec![(0, 0), (3_000, 1), (6_000, 2), (9_000, 3)]
+        );
+        // A later comment queues behind the last kept one, not the dropped
+        let mut comments = comments;
+        comments.push(comment(9, Some(10_000)));
+        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+        assert_eq!(
+            schedule.last(),
+            Some(&LiveSlot {
+                start_ms: 12_000,
+                index: 6
+            })
+        );
+    }
+
+    #[test]
+    fn schedule_keeps_spaced_comments_at_their_timestamps() {
+        let comments = [comment(1, Some(1_000)), comment(2, Some(10_000))];
+        let schedule = build_live_schedule(&comments, 3_000, 9_000);
+        assert_eq!(starts(&schedule), vec![(1_000, 0), (10_000, 1)]);
+        // Gap between windows shows nothing
+        assert_eq!(scheduled_comment(&schedule, 4_000), None);
+        assert_eq!(scheduled_comment(&schedule, 9_999), None);
+        assert_eq!(scheduled_comment(&schedule, 10_500), Some(1));
+    }
+
+    #[test]
+    fn schedule_empty_and_untimed() {
+        assert!(build_live_schedule(&[], 3_000, 9_000).is_empty());
+        assert_eq!(scheduled_comment(&[], 1_000), None);
+        let untimed = [comment(1, None), comment(2, None)];
+        assert!(build_live_schedule(&untimed, 3_000, 9_000).is_empty());
+        let mixed = [comment(1, None), comment(2, Some(5_000))];
+        let schedule = build_live_schedule(&mixed, 3_000, 9_000);
+        assert_eq!(starts(&schedule), vec![(5_000, 1)]);
+        assert_eq!(scheduled_comment(&schedule, 4_000), None);
+        assert_eq!(scheduled_comment(&schedule, 6_000), Some(1));
+    }
+
+    #[test]
+    fn preview_span_covers_bars_between_split_and_cursor() {
+        // 10px bars, split after bar 3 (x = 30)
+        assert_eq!(preview_span(30.0, 55.0, 10.0, 10), Some((30.0, 60.0)));
+        // Cursor before the split: bars from the cursor up to the split
+        assert_eq!(preview_span(30.0, 12.0, 10.0, 10), Some((20.0, 30.0)));
+        // Float error at the split must not pull in a neighbouring bar
+        assert_eq!(preview_span(30.000_002, 40.0, 10.0, 10), Some((30.0, 40.0)));
+        // Clamped to the last bar
+        assert_eq!(preview_span(30.0, 1_000.0, 10.0, 10), Some((30.0, 100.0)));
+        // Nothing to preview
+        assert_eq!(preview_span(30.0, 30.0, 10.0, 10), None);
+        assert_eq!(preview_span(0.0, 50.0, 10.0, 0), None);
+        assert_eq!(preview_span(0.0, 50.0, 0.0, 10), None);
     }
 
     #[test]
